@@ -49,7 +49,7 @@ async def handle_push(request: Request):
 
     start = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=240.0) as client:
             response = await client.post(f"{RESEARCH_API_URL}/research", json=payload)
             response.raise_for_status()
             result = response.json()
