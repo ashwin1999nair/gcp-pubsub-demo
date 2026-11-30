@@ -4,10 +4,11 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-1. change service-b/main.py httpx timeout from 120.0 to 240.0
-2. redeploy service-b with
+1. [DONE 2026-11-30] change service-b/main.py httpx timeout from 120.0 to 240.0
+2. [DONE 2026-11-30] redeploy service-b with
    --set-env-vars="RESEARCH_API_URL=https://research-api-792429040312.europe-west1.run.app"
-3. raise ack deadline to 300
+   (revision service-b-00003-rsh)
+3. [DONE 2026-11-30] raise ack deadline to 300
 4. wait 15 minutes for both services to scale to zero. Confirm with a
    "Shutting down" line in research-api's logs.
 5. publish ONE message with a topic not used before
@@ -34,7 +35,7 @@ Deployed and working:
   the topic, returns 202 with message_id in under a second. Verified.
 - service-b     https://service-b-792429040312.europe-west1.run.app
   Push consumer on POST /push. Decodes the payload, calls research-api
-  POST /research with an httpx client (timeout 120s, to become 240s),
+  POST /research with an httpx client (timeout 240s since 2026-11-30),
   logs START, DONE or FAILED, returns 204 on success and 500 on failure
   so Pub/Sub redelivers. Requires RESEARCH_API_URL. Verified end to end.
 
@@ -42,8 +43,8 @@ Pub/Sub:
 
 - topic research-jobs
 - subscription research-jobs-sub, push to service-b /push
-- ackDeadlineSeconds is 130, raised from the 10s default on 26 Nov.
-  300 decided on 30 Nov, not yet applied (NEXT SESSION step 3).
+- ackDeadlineSeconds is 300. Raised from the 10s default to 130 on
+  26 Nov, then to 300, applied on 2026-11-30.
 - 130 was chosen to sit just above service-b's 120s httpx timeout. That
   margin was too thin; see DECISIONS for the correction. Pub/Sub allows
   up to 600, but a higher value only delays retry when a worker
@@ -67,8 +68,8 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   full path with a fast worker before adding the slow job.
 - 5c. [DONE] Change service-b to call research-api. The job becomes 30-40 seconds.
 - 6. [IN PROGRESS] Hit the ack deadline problem deliberately and fix it.
-  The deadline is raised to 130 but service-b's httpx timeout still needs
-  resizing from 120 to 240, and the deadline from 130 to 300.
+  httpx timeout 240 and ack deadline 300 applied on 2026-11-30. Not yet
+  verified: needs the cold-start test in NEXT SESSION steps 4-6.
 - 7. Idempotency on messageId.
 - 8. Cloud Logging - trace one request end to end.
 - 9. README, .gitignore, push to GitHub as a new repo.
@@ -84,8 +85,8 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   per message (modifyAckDeadline is pull-only), so the only lever is the
   subscription-level --ack-deadline.
 - Ack deadline history: raised from 10 to 130 on 26 Nov. On 30 Nov,
-  after measuring a ~100s cold start on research-api, decided to raise it
-  to 300 (pending, NEXT SESSION step 3).
+  after measuring a ~100s cold start on research-api, raised it to 300
+  alongside an httpx timeout of 240. Both applied on 2026-11-30.
 - Correction to the 130 reasoning. The claim that 130 meant the deadline
   "can never be the binding constraint" was wrong. The deadline clock
   starts at delivery, and service-b has its own cold start (~3s observed)
