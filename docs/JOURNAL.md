@@ -4,16 +4,19 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-1. [DONE 2026-11-30] change service-b/main.py httpx timeout from 120.0 to 240.0
-2. [DONE 2026-11-30] redeploy service-b with
-   --set-env-vars="RESEARCH_API_URL=https://research-api-792429040312.europe-west1.run.app"
-   (revision service-b-00003-rsh)
-3. [DONE 2026-11-30] raise ack deadline to 300
-4. wait 15 minutes for both services to scale to zero. Confirm with a
-   "Shutting down" line in research-api's logs.
-5. publish ONE message with a topic not used before
-6. pass condition is ONE START, tested from cold. Testing warm proves
-   nothing, because the failure only occurs on a cold start.
+Rerun the step 6 cold-start test.
+
+1. Both services must be idle. Overnight is better than a 15 minute
+   wait, because Cloud Run may cache images on the node and a short idle
+   may not reproduce the ~94s image pull. Note that 7 Dec's run came
+   after a week idle and still measured 64.3s, not ~100s, so even a long
+   idle does not guarantee the worst case.
+2. Confirm both are cold: "Shutting down" as the latest lines in
+   research-api's and service-b's logs. `logs read` only looks back one
+   day by default, so add --freshness if the last activity was earlier.
+3. publish ONE message with a topic not used before
+4. pass condition is ONE START ending in DONE, tested from cold. Testing
+   warm proves nothing, because the failure only occurs on a cold start.
 
 ## GCP state
 
@@ -27,9 +30,11 @@ APIs enabled:  run, pubsub, artifactregistry, cloudbuild, logging
 Deployed and working:
 
 - research-api  https://research-api-792429040312.europe-west1.run.app
-  The Research Assistant image, deployed unchanged using --port=8000,
+  The Research Assistant image, deployed using --port=8000,
   4Gi memory (512Mi default crashes on sentence-transformers), cpu=2,
   timeout=300, --allow-unauthenticated. Verified end to end.
+  Since 2026-12-08 runs image v2 (revision research-api-00002-42k) with
+  the Gemini content fix; v1 was the unchanged image from 8 Nov.
 - service-a     https://service-a-792429040312.europe-west1.run.app
   FastAPI publisher. POST /jobs takes {"topic", "n_urls"}, publishes to
   the topic, returns 202 with message_id in under a second. Verified.
@@ -68,8 +73,9 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   full path with a fast worker before adding the slow job.
 - 5c. [DONE] Change service-b to call research-api. The job becomes 30-40 seconds.
 - 6. [IN PROGRESS] Hit the ack deadline problem deliberately and fix it.
-  httpx timeout 240 and ack deadline 300 applied on 2026-11-30. Not yet
-  verified: needs the cold-start test in NEXT SESSION steps 4-6.
+  httpx timeout 240 and ack deadline 300 applied on 2026-11-30. The
+  7 Dec cold-start test failed on an unrelated research-api bug (see
+  session log), now fixed. Not yet passed: rerun per NEXT SESSION.
 - 7. Idempotency on messageId.
 - 8. Cloud Logging - trace one request end to end.
 - 9. README, .gitignore, push to GitHub as a new repo.
@@ -119,6 +125,7 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
 - infrastructure config lives only in gcloud commands, not in version
   control. The ack deadline, env vars, memory and port settings have no
   file representation. Terraform or Pulumi would fix this.
+- research-assistant's requirements.txt has no version pins
 
 ## Session log
 
@@ -178,3 +185,76 @@ Measured from research-api's logs:
   burst three extra instances started, each with its own store and counts
   resetting. Same flaw as the in-memory dedupe planned for step 7, now
   observed rather than assumed.
+
+### 2026-12-07 to 2026-12-08
+
+Cold-start test for step 6 FAILED, but not for a timeout reason.
+research-api returned 500 on every /research request.
+
+- Gemini changed AIMessage.content from a string to a list of content
+  blocks. research-api's ResearchResponse expects report to be a str, so
+  every request raised a Pydantic ValidationError and returned 500.
+- No code change and no redeploy on our side. The container image (v1)
+  had been unchanged since 8 Nov, so the cause had to be upstream.
+  Confirmed: several other projects hit the same break.
+- When it broke is not known. The last successful /research call was
+  2026-11-27 00:01 UTC and the next request was this test on 7 Dec. It
+  broke somewhere in that 11-day window, during which there was no
+  traffic at all.
+- service-b correctly returned 500, Pub/Sub correctly retried. But the
+  message was a poison message: every retry failed identically.
+- research-api cached the result BEFORE validating the response, so the
+  bad object was cached on the first run and served to 271 retries at
+  about 0.02s each. One message was delivered 272 times in 11 minutes
+  (first delivery 23:19:58, last 23:30:59 UTC).
+- Only 1 Gemini call, because every retry hit the cache. If research-api
+  had started a second instance its cache would have been empty and each
+  delivery would have run the full pipeline.
+- Stopped with: gcloud pubsub subscriptions seek research-jobs-sub
+  --time=2026-12-07T23:30:00Z
+- A dead letter topic would have capped this at 5 deliveries (the
+  minimum max-delivery-attempts). It is on the known-gaps list and this
+  is what the gap costs.
+
+Timing measured from the first delivery, which ran the full pipeline and
+only failed while building the response, so it is valid:
+
+- research-api cold start 64.3s this time (request arrival to first
+  pipeline log line), against ~100s on 26 Nov. Cold start varies widely.
+- httpx call 72.9s against the 240s timeout, 167s spare
+- delivery to response 75.3s against the 300s ack deadline, 225s spare
+- so the 240/300 sizing is supported, though step 6 is still not passed.
+  One sample with a fast cold start; on 26 Nov's ~121s the spare would
+  be ~119s and ~176s.
+
+Fixes in research-assistant, 4 commits pushed, CI green, 20 tests:
+
+- agents/content.py extract_text handles str, list of str, and list of
+  dicts taking text from type == "text" blocks. Raises on empty output.
+  In its own module because importing synthesis_agent loads the
+  embedding model.
+- main.py builds and validates ResearchResponse before writing to the
+  cache, so nothing invalid can be stored. Cache-hit path left alone:
+  once nothing invalid can be stored, nothing invalid can be served.
+  That holds only while this process is the cache's sole writer.
+  retrieved_chunks is still stored from the raw result, so it is not
+  covered by that validation.
+- 6 unit tests covering every content shape including the nested
+  signature seen on 7 Dec.
+- 1 import smoke test that loads main. It would NOT have caught this
+  outage, which happened at request time; it guards against broken
+  imports from unpinned rebuilds.
+
+Redeployed research-api as revision research-api-00002-42k, image v2,
+built with Cloud Build from Dockerfile.api in 10m50s. Deployed by image,
+so port, memory, cpu, timeout and env vars carried over. Direct warm
+test returned a 3283 character report in 17.8s. Warm because the
+deploy had started an instance 80s earlier.
+
+Two consequences of rebuilding with unpinned dependencies:
+
+- a newer langchain-google-genai now silently ignores temperature for
+  gemini-2.5-flash. The API still accepts the parameter and it does
+  nothing. Any eval run varying temperature would be measuring noise.
+- requirements.txt pins nothing, so the rebuild pulled whatever was
+  latest. Pin the 16 direct dependencies before the next rebuild.
