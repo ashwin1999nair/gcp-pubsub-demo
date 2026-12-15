@@ -4,19 +4,21 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-Rerun the step 6 cold-start test.
+1. In research-assistant, pin the model explicitly to gemini-3.5-flash
+   and remove the temperature argument.
+2. Rerun the step 6 cold-start test with both services idle:
 
-1. Both services must be idle. Overnight is better than a 15 minute
-   wait, because Cloud Run may cache images on the node and a short idle
-   may not reproduce the ~94s image pull. Note that 7 Dec's run came
-   after a week idle and still measured 64.3s, not ~100s, so even a long
-   idle does not guarantee the worst case.
-2. Confirm both are cold: "Shutting down" as the latest lines in
-   research-api's and service-b's logs. `logs read` only looks back one
-   day by default, so add --freshness if the last activity was earlier.
-3. publish ONE message with a topic not used before
-4. pass condition is ONE START ending in DONE, tested from cold. Testing
-   warm proves nothing, because the failure only occurs on a cold start.
+   a. Both services must be idle. Overnight is better than a 15 minute
+      wait, because Cloud Run may cache images on the node and a short idle
+      may not reproduce the ~94s image pull. Note that 7 Dec's run came
+      after a week idle and still measured 64.3s, not ~100s, so even a long
+      idle does not guarantee the worst case.
+   b. Confirm both are cold: "Shutting down" as the latest lines in
+      research-api's and service-b's logs. `logs read` only looks back one
+      day by default, so add --freshness if the last activity was earlier.
+   c. publish ONE message with a topic not used before
+   d. pass condition is ONE START ending in DONE, tested from cold. Testing
+      warm proves nothing, because the failure only occurs on a cold start.
 
 ## GCP state
 
@@ -126,6 +128,9 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   control. The ack deadline, env vars, memory and port settings have no
   file representation. Terraform or Pulumi would fix this.
 - research-assistant's requirements.txt has no version pins
+- scale-to-zero means a latent break produces no error signal until the
+  next request. Zero errors and zero requests look identical on a
+  dashboard.
 
 ## Session log
 
@@ -186,35 +191,67 @@ Measured from research-api's logs:
   resetting. Same flaw as the in-memory dedupe planned for step 7, now
   observed rather than assumed.
 
-### 2026-12-07 to 2026-12-08
+### 2026-12-07 to 2026-12-08 (corrected 2026-12-15 from Cloud Logging)
 
 Cold-start test for step 6 FAILED, but not for a timeout reason.
 research-api returned 500 on every /research request.
 
-- Gemini changed AIMessage.content from a string to a list of content
-  blocks. research-api's ResearchResponse expects report to be a str, so
-  every request raised a Pydantic ValidationError and returned 500.
+Cause:
+
+- gemini-2.5-flash was retired on 1 December 2026. Requests naming it now
+  silently run on gemini-3.5-flash-lite. No error and no 404: the model
+  string stayed valid and was quietly repointed.
+- The new model returns AIMessage.content as a list of typed content
+  blocks instead of a plain string. ResearchResponse.report is declared
+  as str, so building it raised a Pydantic ValidationError. The pipeline
+  itself completed; only the final response construction failed.
 - No code change and no redeploy on our side. The container image (v1)
-  had been unchanged since 8 Nov, so the cause had to be upstream.
-  Confirmed: several other projects hit the same break.
-- When it broke is not known. The last successful /research call was
-  2026-11-27 00:01 UTC and the next request was this test on 7 Dec. It
-  broke somewhere in that 11-day window, during which there was no
-  traffic at all.
-- service-b correctly returned 500, Pub/Sub correctly retried. But the
-  message was a poison message: every retry failed identically.
-- research-api cached the result BEFORE validating the response, so the
-  bad object was cached on the first run and served to 271 retries at
-  about 0.02s each. One message was delivered 272 times in 11 minutes
-  (first delivery 23:19:58, last 23:30:59 UTC).
-- Only 1 Gemini call, because every retry hit the cache. If research-api
-  had started a second instance its cache would have been empty and each
-  delivery would have run the full pipeline.
-- Stopped with: gcloud pubsub subscriptions seek research-jobs-sub
+  had been unchanged since 8 Nov.
+
+Dates, established from Cloud Logging on 15 Dec:
+
+- last successful request 27 Nov 00:01:53, HTTP 200
+- no requests at all between 27 Nov 00:01:53 and 7 Dec 23:20:01
+- first 500 at 7 Dec 23:20:01
+- so the break was latent from 1 December and first observed on
+  7 December. There were no failing requests in between because there
+  was no traffic at all. On a scale-to-zero service, zero errors and zero
+  requests look identical on a dashboard. Error-rate monitoring would
+  never have fired. The only thing that surfaced this was sending a
+  request by hand.
+- the 1 December date comes from Google's deprecation schedule, not from
+  these logs. The logs are silent in that window and cannot date the
+  reroute.
+
+Cache poisoning, visible in the request timestamps:
+
+- first failure 23:20:01, second 23:21:14, a 73 second gap: the first
+  request ran the whole pipeline including cold start. Its logged
+  latency is 72.06s, and Cloud Run request log timestamps are arrival
+  times: read as response times, it would have started at 23:18:49,
+  before the first delivery at 23:19:58. It ended at 23:21:13.5 and the
+  redelivery arrived 1.1s later.
+- every request after that has a latency of 0.02 to 0.03s, the cache hit
+- spacing between retries: about 0.6s at first (151 of 271 retries in
+  23:21 and 23:22, median 0.60s), then push backoff stretched it: median
+  ~1.3s in 23:23 to 23:24, ~4.5 to 6.7s from 23:25 on, longest 20.2s.
+  Mean over all 271 gaps 2.17s.
+- of that spacing, 0.02s is research-api serving the cached failure
+  (measured). The remainder is service-b handling the push, calling
+  research-api and returning 500, plus Pub/Sub's redelivery turnaround.
+  Those two were not measured separately, so the split between our code
+  and Pub/Sub is unknown.
+- research-api cached the result BEFORE validating it, so the invalid
+  object was stored on the first run and served to every retry
+- one message delivered 272 times in 11 minutes, on a single Gemini call.
+  If research-api had started a second instance its cache would have
+  been empty and each delivery would have run the full pipeline.
+- service-b correctly returned 500 and Pub/Sub correctly retried, but
+  this was a poison message: every retry failed identically
+- stopped with: gcloud pubsub subscriptions seek research-jobs-sub
   --time=2026-12-07T23:30:00Z
-- A dead letter topic would have capped this at 5 deliveries (the
-  minimum max-delivery-attempts). It is on the known-gaps list and this
-  is what the gap costs.
+- a dead letter topic would have capped this at 5 deliveries (the
+  minimum max-delivery-attempts)
 
 Timing measured from the first delivery, which ran the full pipeline and
 only failed while building the response, so it is valid:
@@ -229,10 +266,10 @@ only failed while building the response, so it is valid:
 
 Fixes in research-assistant, 4 commits pushed, CI green, 20 tests:
 
-- agents/content.py extract_text handles str, list of str, and list of
-  dicts taking text from type == "text" blocks. Raises on empty output.
-  In its own module because importing synthesis_agent loads the
-  embedding model.
+- agents/content.py extract_text normalises str, list of str, and list
+  of dicts, taking text from type == "text" blocks and discarding
+  thinking blocks. Raises on empty output. In its own module because
+  importing synthesis_agent loads the embedding model.
 - main.py builds and validates ResearchResponse before writing to the
   cache, so nothing invalid can be stored. Cache-hit path left alone:
   once nothing invalid can be stored, nothing invalid can be served.
@@ -251,10 +288,21 @@ so port, memory, cpu, timeout and env vars carried over. Direct warm
 test returned a 3283 character report in 17.8s. Warm because the
 deploy had started an instance 80s earlier.
 
-Two consequences of rebuilding with unpinned dependencies:
+Rebuilt with unpinned dependencies: requirements.txt pins nothing, so
+the rebuild pulled whatever was latest. Pin the 16 direct dependencies
+before the next rebuild.
 
-- a newer langchain-google-genai now silently ignores temperature for
-  gemini-2.5-flash. The API still accepts the parameter and it does
-  nothing. Any eval run varying temperature would be measuring noise.
-- requirements.txt pins nothing, so the rebuild pulled whatever was
-  latest. Pin the 16 direct dependencies before the next rebuild.
+Temperature is ignored:
+
+- sampling parameters are deprecated and ignored on current Gemini
+  models, including gemini-3.5-flash-lite. The API still accepts
+  temperature and it has no effect. Future models are expected to
+  reject it with HTTP 400.
+- this is a model-side change, not a langchain-google-genai change.
+- any eval run varying temperature would be measuring noise.
+
+DECISIONS: do not record pinning as the fix for this. The reroute
+happened server side, keyed off the model string. No dependency pin
+could have prevented it. A model string is not a version pin: it is a
+label the provider can repoint, and when they do, the code keeps running
+and returns something different. Pin dependencies for other reasons.
