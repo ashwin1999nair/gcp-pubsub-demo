@@ -4,8 +4,11 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-1. In research-assistant, pin the model explicitly to gemini-3.5-flash
-   and remove the temperature argument.
+1. Test the dead letter path with a message that fails with a 5xx.
+   Expect 5 FAILED lines, then one message in
+   research-jobs-dead-letter-sub. This is also the first proof that
+   attempt= is real: the REJECTED test logged attempt=1, which the
+   code's fallback would also produce.
 2. Rerun the step 6 cold-start test with both services idle:
 
    a. Both services must be idle. Overnight is better than a 15 minute
@@ -35,8 +38,12 @@ Deployed and working:
   The Research Assistant image, deployed using --port=8000,
   4Gi memory (512Mi default crashes on sentence-transformers), cpu=2,
   timeout=300, --allow-unauthenticated. Verified end to end.
-  Since 2026-12-08 runs image v2 (revision research-api-00002-42k) with
-  the Gemini content fix; v1 was the unchanged image from 8 Nov.
+  Live revision research-api-00004-zpn, image research-api:v4 (revision
+  created 2026-12-16), which adds the model log line. Request model has
+  extra="forbid" (confirmed 2026-12-17 from the live /openapi.json:
+  additionalProperties false). History: v1 was the unchanged image from
+  8 Nov; v2 (research-api-00002-42k, 2026-12-08) added the Gemini content
+  fix.
 - service-a     https://service-a-792429040312.europe-west1.run.app
   FastAPI publisher. POST /jobs takes {"topic", "n_urls"}, publishes to
   the topic, returns 202 with message_id in under a second. Verified.
@@ -45,8 +52,9 @@ Deployed and working:
   POST /research with an httpx client (timeout 240s since 2026-11-30),
   logs START, DONE or FAILED, returns 204 on success and 500 on failure
   so Pub/Sub redelivers. Requires RESEARCH_API_URL. Verified end to end.
-  Commit 8bf797b (2026-12-17, NOT YET DEPLOYED) adds REJECTED: 400 and
-  422 from research-api are acked with 204 and dropped.
+  Since 2026-12-17 runs revision service-b-00004-7qw (commit 8bf797b,
+  source deploy), which adds REJECTED: 400 and 422 from research-api are
+  acked with 204 and dropped. REJECTED path verified 2026-12-17.
 
 Pub/Sub:
 
@@ -414,3 +422,33 @@ Not yet verified:
   reading 1. All 272 deliveries on 7 Dec logged attempt=1.
 - the push subscription has no oidcToken, so service-b accepts
   unauthenticated pushes. Already listed as a known shortcut.
+
+Later on 2026-12-17: deployed and tested the REJECTED path.
+
+- deployed service-b with `gcloud run deploy service-b --source .
+  --region=europe-west1`, same method as before (image in the
+  cloud-run-source-deploy registry). Revision service-b-00004-7qw.
+  RESEARCH_API_URL, memory, cpu and timeout carried over. requirements.txt
+  is unpinned, so this build pulled current fastapi, uvicorn and httpx.
+- published directly to the topic, not through service-a, whose
+  JobRequest model would strip the unknown field:
+  `gcloud pubsub topics publish research-jobs --message='{"topic": "test
+  rejected path", "n_urls": 3, "bogus_field": 1}'`, message_id
+  23843775922739420.
+- result, PASSED:
+
+```
+01:44:34.517 START message_id=23843775922739420 attempt=1 topic='test rejected path'
+01:44:34.761 REJECTED message_id=23843775922739420 attempt=1 after 0.2s status=422 body='{"detail":[{"type":"extra_forbidden","loc":["body","bogus_field"],"msg":"Extra inputs are not permitted","input":1}]}', dropping
+```
+
+- service-b /push returned 204 in 0.25s. research-api /research returned
+  422 in 0.005s. No redelivery of that message_id over the following
+  ~90s, which is well past the 10s minimum retry delay.
+  research-jobs-dead-letter-sub pulled 0 items.
+- attempt=1 does NOT prove deliveryAttempt is now populated. A real first
+  delivery and the code's fallback both log 1. Only an attempt=2 or
+  higher, from the dead letter test, will show it.
+- research-api was warm for this test: its request log shows a /research
+  call returning 200 in 65.6s at 01:39:28, about 5 minutes earlier, that
+  did not come from this test. Source not identified.
