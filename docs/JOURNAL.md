@@ -449,6 +449,22 @@ Later on 2026-12-17: deployed and tested the REJECTED path.
 - attempt=1 does NOT prove deliveryAttempt is now populated. A real first
   delivery and the code's fallback both log 1. Only an attempt=2 or
   higher, from the dead letter test, will show it.
-- research-api was warm for this test: its request log shows a /research
-  call returning 200 in 65.6s at 01:39:28, about 5 minutes earlier, that
-  did not come from this test. Source not identified.
+- research-api was warm for this test because Claude Code's own check
+  cold-started it: GET /openapi.json at 01:39:28, user agent curl/8.4.0,
+  run to confirm extra="forbid" before the deploy. No unknown caller.
+- this was first misreported as an unexplained /research call. Cause: in
+  Cloud Logging the : operator matches substrings, and the hostname
+  https://research-api-... contains the string /research, so
+  requestUrl:"/research" matched every request to that service
+  regardless of path. The equivalent /push filter on service-b worked
+  only by luck, because that hostname does not contain /push. Anchor
+  path filters to the path, for example requestUrl=~"\.run\.app/research".
+- that GET took 65.6s, a clean cold-start measurement: /openapi.json does
+  no pipeline work, so it isolates container start from pipeline time.
+  Alongside the others:
+  - 26 Nov: ~100s (94s container start and image pull, 6s model load)
+  - 7 Dec: 64.3s (request arrival to first pipeline log line)
+  - 17 Dec: 65.6s (request arrival to /openapi.json response, image v4)
+  The last two agree. They measure slightly different end points and
+  ran on different images, so read them as the same order of magnitude
+  rather than a match to the second.
