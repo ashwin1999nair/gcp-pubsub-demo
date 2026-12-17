@@ -44,6 +44,13 @@ async def handle_push(request: Request):
         )
         return Response(status_code=204)
 
+    if not isinstance(payload, dict):
+        logger.error(
+            "message %s payload is not a JSON object (%s), dropping",
+            message_id, type(payload).__name__
+        )
+        return Response(status_code=204)
+
     logger.info(
         "START message_id=%s attempt=%s topic=%r",
         message_id, attempt, payload.get("topic")
