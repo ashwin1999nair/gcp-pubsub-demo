@@ -4,12 +4,7 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-1. Test the dead letter path with a message that fails with a 5xx.
-   Expect 5 FAILED lines, then one message in
-   research-jobs-dead-letter-sub. This is also the first proof that
-   attempt= is real: the REJECTED test logged attempt=1, which the
-   code's fallback would also produce.
-2. Rerun the step 6 cold-start test with both services idle:
+1. Rerun the step 6 cold-start test with both services idle:
 
    a. Both services must be idle. Overnight is better than a 15 minute
       wait, because Cloud Run may cache images on the node and a short idle
@@ -68,8 +63,9 @@ Pub/Sub:
   genuinely dies.
 - dead letter policy since 2026-12-17: topic research-jobs-dead-letter,
   max-delivery-attempts 5, retained in pull subscription
-  research-jobs-dead-letter-sub (31 days, never expires). deliveryAttempt
-  should now be populated; before this it always read 1.
+  research-jobs-dead-letter-sub (31 days, never expires). Dead letter
+  path verified 2026-12-17. deliveryAttempt is now populated (attempt=1
+  to 5 observed); before this it always read 1.
 - retry policy since 2026-12-17: min 10s, max 600s.
 - both subscriptions set to never expire since 2026-12-17.
 
@@ -383,13 +379,14 @@ Retry policy on research-jobs-sub, --min-retry-delay=10s
 - what it protects against is fast failures: research-api returning 503
   during a deploy or under overload, or crashing quickly. Two such 500s
   occurred on 26 Nov under load.
-- 600s will rarely bind. Five attempts means four waits. If Pub/Sub
-  doubles from the 10s minimum the waits are roughly 10 + 20 + 40 + 80,
-  about 150s total, so a fast-failing message is dead-lettered after
-  about 2.5 minutes. This is an ESTIMATE: Google does not publish the
-  multiplier, and it has not been measured from logs.
-- for a 7 Dec style poison message this means 5 deliveries over about
-  2.5 minutes, then dead-lettered. Previously there was no cap and it
+- 600s will rarely bind. Five attempts means four waits. The original
+  estimate assumed doubling from 10s (10 + 20 + 40 + 80, about 150s).
+  SUPERSEDED by the measurement later the same day (see the dead letter
+  test below): the waits were 12.6, 17.9, 21.0 and 19.0s, about 70s in
+  total. No doubling was observed. One sample.
+- for a 7 Dec style poison message this means 5 deliveries, then
+  dead-lettered. Measured: about 70s of backoff plus about 24s before
+  the forward, so roughly 1.5 minutes for a fast-failing message. Previously there was no cap and it
   reached 272 deliveries in 11 minutes before being stopped by hand.
 
 Final state of research-jobs-sub (gcloud describe):
@@ -468,3 +465,78 @@ Later on 2026-12-17: deployed and tested the REJECTED path.
   The last two agree. They measure slightly different end points and
   ran on different images, so read them as the same order of magnitude
   rather than a match to the second.
+
+Later on 2026-12-17: dead letter path tested. PASSED.
+
+Method: no payload makes research-api return a fast 5xx (malformed
+payloads get 422, which service-b now drops), so service-b was pointed
+at a path that does not exist on research-api, giving a fast 404 that
+service-b turns into 500:
+
+```
+gcloud run services update service-b --region=europe-west1 --update-env-vars=RESEARCH_API_URL=https://research-api-792429040312.europe-west1.run.app/dlq-test
+gcloud pubsub topics publish research-jobs --message='{"topic": "test dead letter path", "n_urls": 3}'
+gcloud run services update service-b --region=europe-west1 --update-env-vars=RESEARCH_API_URL=https://research-api-792429040312.europe-west1.run.app
+```
+
+- broken revision service-b-00005-5ml. Reverted as service-b-00006-bqz,
+  confirmed by describe: RESEARCH_API_URL =
+  https://research-api-792429040312.europe-west1.run.app, 100% traffic.
+- message_id 23841213051355879, published 02:01:36.682. No Gemini or
+  Tavily cost: research-api only served 404s.
+
+The five deliveries (Cloud Run request log arrival times, service-b
+/push):
+
+```
+attempt  arrival        status  latency
+1        02:01:37.309   500     62.33s   (research-api cold start)
+2        02:02:52.275   500     0.04s
+3        02:03:10.262   500     0.05s
+4        02:03:31.263   500     0.04s
+5        02:03:50.315   500     0.03s
+```
+
+Each logged FAILED ... (HTTPStatusError status=404) with attempt=1 to 5,
+so deliveryAttempt is now real. This settles what the REJECTED test
+could not.
+
+Measured backoff, from service-b's 500 response to the next delivery
+arriving:
+
+```
+after attempt 1:  12.6s
+after attempt 2:  17.9s
+after attempt 3:  21.0s
+after attempt 4:  19.0s
+total:            ~70.5s
+```
+
+- this replaces the 10 + 20 + 40 + 80 estimate. The waits rose from
+  about 13s to about 20s and then stopped rising. No doubling. Why it
+  levels off at about 20s is not known: Google does not document the
+  push backoff curve. One sample, so do not treat 20s as a constant.
+- 600s did not bind, as expected.
+- arrival to arrival gaps were 75.0, 18.0, 21.0 and 19.1s; the first
+  includes attempt 1's 62.3s cold-start wait.
+- the dead-lettered message was published to research-jobs-dead-letter
+  at 02:04:14.340, 24.0s after attempt 5's 500. Total from publish to
+  dead-lettered: 157.7s, of which ~62s was research-api's cold start.
+
+In research-jobs-dead-letter-sub (pulled without ack, so it stays as
+the record):
+
+- a NEW messageId, 23841608208778270. The original message_id is not
+  carried over, so correlating a dead letter back to service-b's logs
+  needs the payload or the publish time.
+- attributes: CloudPubSubDeadLetterSourceDeliveryCount 5,
+  CloudPubSubDeadLetterSourceSubscription research-jobs-sub,
+  CloudPubSubDeadLetterSourceTopicPublishTime 2026-12-17T02:01:36.682.
+- data decodes to the original payload.
+
+Also measured: research-api cold start of 61.7s on attempt 1 (POST to a
+404 path, no pipeline work), consistent with 65.6s and 64.3s.
+
+The 404 path being retried rather than dropped is the intended behaviour
+from the 400/422 decision: 404 means the system is misconfigured, as it
+was here by design.
