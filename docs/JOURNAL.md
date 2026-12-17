@@ -50,6 +50,9 @@ Deployed and working:
   Since 2026-12-17 runs revision service-b-00004-7qw (commit 8bf797b,
   source deploy), which adds REJECTED: 400 and 422 from research-api are
   acked with 204 and dropped. REJECTED path verified 2026-12-17.
+  Since 2026-12-17 runs revision service-b-00007-mcn (commit adba8be),
+  which also drops payloads that decode to valid JSON but not an object.
+  Verified 2026-12-17.
 
 Pub/Sub:
 
@@ -540,3 +543,35 @@ Also measured: research-api cold start of 61.7s on attempt 1 (POST to a
 The 404 path being retried rather than dropped is the intended behaviour
 from the 400/422 decision: 404 means the system is misconfigured, as it
 was here by design.
+
+Later on 2026-12-17: non-object payload fix. PASSED.
+
+- bug: a message whose data was valid JSON but not an object ([],
+  "string", 42) crashed at payload.get("topic") before START was
+  logged. FastAPI returned a bare 500 with nothing explaining it, and
+  Pub/Sub retried until the dead letter policy stopped it at 5.
+- fix (commit adba8be): after json.loads, if the result is not a dict,
+  log "message <id> payload is not a JSON object (<type>), dropping" and
+  return 204. Same place and wording as the decode failure, before
+  START. A decodable payload of the wrong shape is as unprocessable as
+  an undecodable one.
+- deployed by source deploy as revision service-b-00007-mcn.
+  RESEARCH_API_URL confirmed unchanged by describe.
+- test: `gcloud pubsub topics publish research-jobs --message='[]'`,
+  message_id 23839972616667940.
+
+```
+02:14:11.625  /push 204 in 0.010s (service-b-00007-mcn)
+02:14:11.641  message 23839972616667940 payload is not a JSON object (list), dropping
+```
+
+- one delivery, no redelivery. Checked about 80s later, past the 10s
+  minimum retry delay; the instance shut down idle at 02:15:11 with no
+  further /push requests.
+- research-jobs-dead-letter-sub still holds only the earlier dead letter
+  test message (messageId 23841608208778270). Nothing new.
+- research-api was not called.
+- the drop line, like the existing decode-failure line it copies, has no
+  leading keyword such as REJECTED or DROPPED, so it is not greppable
+  the way START, DONE, FAILED and REJECTED are. Search for "dropping"
+  to find all three drop paths (no data, undecodable, not an object).
