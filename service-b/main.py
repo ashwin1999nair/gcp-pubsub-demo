@@ -11,6 +11,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 RESEARCH_API_URL = os.environ["RESEARCH_API_URL"]
+MAX_LOGGED_BODY = 500
+PERMANENT_STATUSES = {400, 422}
 
 app = FastAPI()
 
@@ -53,6 +55,23 @@ async def handle_push(request: Request):
             response = await client.post(f"{RESEARCH_API_URL}/research", json=payload)
             response.raise_for_status()
             result = response.json()
+    except httpx.HTTPStatusError as e:
+        elapsed = time.monotonic() - start
+        status = e.response.status_code
+        if status in PERMANENT_STATUSES:
+            body = e.response.text
+            if len(body) > MAX_LOGGED_BODY:
+                body = body[:MAX_LOGGED_BODY] + "...[truncated]"
+            logger.error(
+                "REJECTED message_id=%s attempt=%s after %.1fs status=%s body=%r, dropping",
+                message_id, attempt, elapsed, status, body
+            )
+            return Response(status_code=204)
+        logger.error(
+            "FAILED message_id=%s attempt=%s after %.1fs (HTTPStatusError status=%s)",
+            message_id, attempt, elapsed, status
+        )
+        return Response(status_code=500)
     except Exception as e:
         elapsed = time.monotonic() - start
         logger.error(
