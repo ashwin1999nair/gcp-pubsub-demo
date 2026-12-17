@@ -45,6 +45,8 @@ Deployed and working:
   POST /research with an httpx client (timeout 240s since 2026-11-30),
   logs START, DONE or FAILED, returns 204 on success and 500 on failure
   so Pub/Sub redelivers. Requires RESEARCH_API_URL. Verified end to end.
+  Commit 8bf797b (2026-12-17, NOT YET DEPLOYED) adds REJECTED: 400 and
+  422 from research-api are acked with 204 and dropped.
 
 Pub/Sub:
 
@@ -56,8 +58,12 @@ Pub/Sub:
   margin was too thin; see DECISIONS for the correction. Pub/Sub allows
   up to 600, but a higher value only delays retry when a worker
   genuinely dies.
-- no dead letter policy, so deliveryAttempt is never populated and always
-  reads 1. Duplicate detection relies on repeated message_id.
+- dead letter policy since 2026-12-17: topic research-jobs-dead-letter,
+  max-delivery-attempts 5, retained in pull subscription
+  research-jobs-dead-letter-sub (31 days, never expires). deliveryAttempt
+  should now be populated; before this it always read 1.
+- retry policy since 2026-12-17: min 10s, max 600s.
+- both subscriptions set to never expire since 2026-12-17.
 
 ## Architecture
 
@@ -123,7 +129,9 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   retrieve the result. Real systems need GET /jobs/{id}, a websocket, or
   an email.
 - Ordering is not guaranteed and we are not using ordering keys.
-- No dead letter topic, so poison messages retry until expiry.
+- Dead letter topic added 2026-12-17, but nothing alerts on it. A
+  dead-lettered message sits in research-jobs-dead-letter-sub until
+  someone looks.
 - infrastructure config lives only in gcloud commands, not in version
   control. The ack deadline, env vars, memory and port settings have no
   file representation. Terraform or Pulumi would fix this.
@@ -306,3 +314,103 @@ happened server side, keyed off the model string. No dependency pin
 could have prevented it. A model string is not a version pin: it is a
 label the provider can repoint, and when they do, the code keeps running
 and returns something different. Pin dependencies for other reasons.
+
+### 2026-12-17
+
+Permanent vs transient failures in service-b, and a dead letter topic.
+No build or deploy this session.
+
+service-b code (commit 8bf797b, NOT YET DEPLOYED, so the running
+revision still returns 500 on every failure):
+
+- research-api now has extra="forbid" on its request model, so a request
+  with an unrecognised field returns 422 instead of having the field
+  silently dropped. Under the old service-b that message would retry for
+  the full 7-day retention: a poison message, the 7 Dec pattern.
+- httpx.HTTPStatusError is now caught separately. 400 and 422 mean the
+  message itself is malformed and will never succeed: logged as REJECTED
+  with status and response body (truncated to 500 chars), then 204 to
+  ack and drop.
+- every other HTTP error, including other 4xx, still logs FAILED and
+  returns 500. 401, 403 and 404 mean the system is misconfigured and the
+  message is fine, so acking them would silently drain the queue during
+  a recoverable outage. 408 and 429 are transient by definition. The
+  distinction is whether the message is wrong or the system is wrong,
+  not the status class.
+- timeouts, connection errors and anything else stay 500.
+- REJECTED was chosen over a keyword containing FAILED so that grepping
+  FAILED does not mix the two cases.
+
+Dead letter topic, gcloud only:
+
+- created topic research-jobs-dead-letter
+- created pull subscription research-jobs-dead-letter-sub on it,
+  --expiration-period=never, message retention 31 days. A dead letter
+  subscription is idle by nature, so the default 31-day inactivity TTL
+  would delete it. A dead-lettered message is the record of a failure,
+  and 7 days is not long enough to be sure of noticing it.
+- attached the dead letter policy to research-jobs-sub,
+  max-delivery-attempts 5 (the minimum)
+- granted the Pub/Sub service agent
+  service-792429040312@gcp-sa-pubsub.iam.gserviceaccount.com
+  roles/pubsub.publisher on research-jobs-dead-letter and
+  roles/pubsub.subscriber on research-jobs-sub, both at resource level.
+  Without these the policy is attached but forwards nothing.
+- set research-jobs-sub to --expiration-period=never. It had a 31-day
+  inactivity TTL. There was an 11-day publish gap between 26 Nov and
+  7 Dec, so this was reachable. If it fired, service-a would keep
+  returning 202 and the messages would go to a topic with no
+  subscription, processed by nothing.
+
+Retry policy on research-jobs-sub, --min-retry-delay=10s
+--max-retry-delay=600s:
+
+- without it, push backoff spaced retries ~0.6 to 1.3s apart (7 Dec), so
+  5 attempts would be used in a few seconds and a recoverable message
+  would be dead-lettered.
+- it does NOT help with cold starts. A cold start is a slow response,
+  not a fast failure: service-b waits up to 240s and a ~100s cold start
+  fits inside that, and an attempt that runs past 240s was already
+  spread out by its own duration.
+- what it protects against is fast failures: research-api returning 503
+  during a deploy or under overload, or crashing quickly. Two such 500s
+  occurred on 26 Nov under load.
+- 600s will rarely bind. Five attempts means four waits. If Pub/Sub
+  doubles from the 10s minimum the waits are roughly 10 + 20 + 40 + 80,
+  about 150s total, so a fast-failing message is dead-lettered after
+  about 2.5 minutes. This is an ESTIMATE: Google does not publish the
+  multiplier, and it has not been measured from logs.
+- for a 7 Dec style poison message this means 5 deliveries over about
+  2.5 minutes, then dead-lettered. Previously there was no cap and it
+  reached 272 deliveries in 11 minutes before being stopped by hand.
+
+Final state of research-jobs-sub (gcloud describe):
+
+```
+ackDeadlineSeconds: 300
+deadLetterPolicy:
+  deadLetterTopic: projects/research-pubsub-demo/topics/research-jobs-dead-letter
+  maxDeliveryAttempts: 5
+expirationPolicy: {}
+messageRetentionDuration: 604800s
+pushConfig:
+  pushEndpoint: https://service-b-792429040312.europe-west1.run.app/push
+retryPolicy:
+  maximumBackoff: 600s
+  minimumBackoff: 10s
+state: ACTIVE
+```
+
+Not yet verified:
+
+- the REJECTED path: needs service-b deployed, then a message with an
+  extra field. Pass is one REJECTED line and no redelivery.
+- the dead letter path: a message that fails fast with 500 should show
+  attempt=1 to 5 in service-b's logs, then appear in
+  research-jobs-dead-letter-sub (gcloud pubsub subscriptions pull
+  research-jobs-dead-letter-sub --limit=5).
+- deliveryAttempt is only populated when a dead letter policy exists, so
+  attempt= in service-b's logs should now count up instead of always
+  reading 1. All 272 deliveries on 7 Dec logged attempt=1.
+- the push subscription has no oidcToken, so service-b accepts
+  unauthenticated pushes. Already listed as a known shortcut.
