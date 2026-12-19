@@ -4,19 +4,8 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-1. Rerun the step 6 cold-start test with both services idle:
-
-   a. Both services must be idle. Overnight is better than a 15 minute
-      wait, because Cloud Run may cache images on the node and a short idle
-      may not reproduce the ~94s image pull. Note that 7 Dec's run came
-      after a week idle and still measured 64.3s, not ~100s, so even a long
-      idle does not guarantee the worst case.
-   b. Confirm both are cold: "Shutting down" as the latest lines in
-      research-api's and service-b's logs. `logs read` only looks back one
-      day by default, so add --freshness if the last activity was earlier.
-   c. publish ONE message with a topic not used before
-   d. pass condition is ONE START ending in DONE, tested from cold. Testing
-      warm proves nothing, because the failure only occurs on a cold start.
+Step 6 PASSED on 2026-12-19 (see session log). Next is step 7,
+idempotency on messageId.
 
 ## GCP state
 
@@ -87,10 +76,10 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
 - 5b. [DONE] Create the push subscription pointing at service-b's URL. Test the
   full path with a fast worker before adding the slow job.
 - 5c. [DONE] Change service-b to call research-api. The job becomes 30-40 seconds.
-- 6. [IN PROGRESS] Hit the ack deadline problem deliberately and fix it.
+- 6. [DONE] Hit the ack deadline problem deliberately and fix it.
   httpx timeout 240 and ack deadline 300 applied on 2026-11-30. The
   7 Dec cold-start test failed on an unrelated research-api bug (see
-  session log), now fixed. Not yet passed: rerun per NEXT SESSION.
+  session log), now fixed. Passed from cold on 2026-12-19.
 - 7. Idempotency on messageId.
 - 8. Cloud Logging - trace one request end to end.
 - 9. README, .gitignore, push to GitHub as a new repo.
@@ -575,3 +564,88 @@ Later on 2026-12-17: non-object payload fix. PASSED.
   leading keyword such as REJECTED or DROPPED, so it is not greppable
   the way START, DONE, FAILED and REJECTED are. Search for "dropping"
   to find all three drop paths (no data, undecodable, not an object).
+
+### 2026-12-19
+
+Step 6 cold-start test. PASSED.
+
+Idle check before publishing, Cloud Logging only, no request to any
+service:
+
+- zero requests in the hour before publish to research-api /research
+  and service-b /push (path-anchored: requestUrl=~"\.run\.app/research",
+  requestUrl=~"\.run\.app/push"), and zero requests on any path to
+  research-api, service-b or service-a.
+- latest lines in both services were shutdowns: research-api
+  2026-12-17 03:21:49, service-b 2026-12-17 02:47:34. About 46 hours idle.
+
+Published one message through service-a:
+
+```
+POST /jobs {"topic": "cold start verification December 2026", "n_urls": 3}
+202 {"status":"accepted","message_id":"23861654689107621"}
+```
+
+All times below are from Cloud Logging (UTC). The local machine clock
+read about 19s behind GCP, so curl-side timestamps were not used.
+
+Request log (arrival time, status, latency):
+
+```
+01:07:58.976  service-a     POST /jobs      202  4.54s   (service-a cold start)
+01:08:04.554  service-b     POST /push      204  86.07s
+01:08:07.832  research-api  POST /research  200  82.57s
+```
+
+service-b:
+
+```
+01:08:07.465  START message_id=23861654689107621 attempt=1 topic='cold start verification December 2026'
+01:09:30.801  DONE message_id=23861654689107621 attempt=1 in 83.3s report_chars=4391 sources=3
+```
+
+Results:
+
+- pass condition met: exactly one START and one DONE. Rechecked at about
+  01:16, past the 01:13:04 ack deadline: still one /push request, one
+  START, one DONE.
+- no FAILED, REJECTED or drop lines (there is no DROPPED keyword in the
+  code; the drop paths log "dropping", searched for that). No 5xx from
+  any of the three services.
+- publish to DONE: 91.8s from service-a's request arrival, 87.3s from
+  the 202 being returned. Pub/Sub delivered about 1.0s after the 202.
+- service-b cold start: 2.9s (/push arrival to START).
+- research-api cold start: about 59 to 60s. Request latency 82.57s,
+  pipeline 23.6s (startup probe success to the 200 line), so about 59.0s
+  of cold start. 59.4s from arrival to startup probe success, 60.3s from
+  arrival to the first pipeline log line (the same end point as 7 Dec's
+  64.3s). Breakdown: instance start to first import output 52.8s, then
+  about 6.6s model load to app ready.
+- research-api pipeline: search 0.7s, scrape 1.6s, embed+store 2.5s,
+  retrieve 0.0s, gemini 18.5s.
+- cold starts so far: ~100s (26 Nov), 64.3s (7 Dec), 65.6s and 61.7s
+  (17 Dec), ~59 to 60s (19 Dec). 46 hours idle did not reproduce the
+  26 Nov image pull. The ~100s case has been measured once and not
+  since.
+
+Headroom, measured:
+
+- httpx call 83.3s against the 240s timeout: 156.7s spare.
+- delivery to response 86.07s against the 300s ack deadline: 213.9s
+  spare.
+- 26 Nov's margin was 1s (121s against a 120s timeout). This run is one
+  sample with a fast cold start. NOT measured, extrapolated: with the
+  26 Nov ~100s cold start the httpx call would be about 124s (116s
+  spare) and delivery to response about 127s (173s spare). research-api's
+  cold start would need to exceed about 216s before the httpx timeout
+  binds.
+
+Other readings:
+
+- [model] requested=gemini-3.5-flash returned=gemini-3.6-flash MISMATCH,
+  unchanged from the last reading.
+- attempt=1. Consistent with deliveryAttempt being populated, which the
+  17 Dec dead letter test proved (attempt=1 to 5), but this log line
+  alone cannot show it: a real first delivery and the code's fallback
+  both print 1.
+- research-api cached the result (1 entry), per instance as before.
