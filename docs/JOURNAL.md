@@ -4,8 +4,8 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-Step 6 PASSED on 2026-12-19 (see session log). Next is step 7,
-idempotency on messageId.
+Step 6 PASSED on 2026-12-19 (see session log). Step 7, idempotency on
+messageId in Firestore, is written but not deployed (see 2026-12-21).
 
 ## GCP state
 
@@ -13,7 +13,13 @@ idempotency on messageId.
 Project ID:    research-pubsub-demo
 Region:        europe-west1 (use this everywhere, do not mix regions)
 Billing:       linked, spend cap enforcement on Cloud Run at EUR 5
-APIs enabled:  run, pubsub, artifactregistry, cloudbuild, logging
+APIs enabled:  run, pubsub, artifactregistry, cloudbuild, logging,
+               firestore (2026-12-21)
+Firestore:     (default) database, FIRESTORE_NATIVE, europe-west1,
+               freeTier true, created 2026-12-21
+IAM:           roles/datastore.user on the default compute service
+               account 792429040312-compute@developer.gserviceaccount.com,
+               project level (see known shortcuts)
 ```
 
 Deployed and working:
@@ -80,7 +86,8 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   httpx timeout 240 and ack deadline 300 applied on 2026-11-30. The
   7 Dec cold-start test failed on an unrelated research-api bug (see
   session log), now fixed. Passed from cold on 2026-12-19.
-- 7. Idempotency on messageId.
+- 7. Idempotency on messageId, in Firestore. Infrastructure done and
+  code written 2026-12-21. NOT YET DEPLOYED OR TESTED.
 - 8. Cloud Logging - trace one request end to end.
 - 9. README, .gitignore, push to GitHub as a new repo.
 
@@ -110,9 +117,30 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   (b) ack immediately, write a job record, have the client poll.
 - Idempotency is still required even with the deadline raised, because
   ack deadlines are not guaranteed without exactly-once delivery, and an
-  ack can be lost in transit. In-memory dedupe on messageId is what we
-  will build, and the README must say plainly that it is wrong on
-  multi-instance Cloud Run and that Firestore or Redis is the real answer.
+  ack can be lost in transit. Exactly-once delivery is not available on
+  push subscriptions.
+- Step 7 (2026-12-21) dedupes on messageId in Firestore, collection
+  processed_messages. This superseded the earlier plan of an in-memory
+  set, which would be wrong on multi-instance Cloud Run: on 26 Nov
+  several instances ran copies of one message at once. Default database
+  (free quota covers one per project), Native mode, europe-west1
+  regional rather than eur3, which costs double per operation.
+- Claim is a create-only write, so check and claim are one atomic
+  operation. On an existing claim: done -> DUPLICATE, 204; running and
+  under 10 min old -> IN_FLIGHT, 500; running and older -> STALE_CLAIM,
+  take over and run. 10 min because the longest measured run is ~90s.
+- IN_FLIGHT returns 500, not 204. A spurious dead letter is visible and
+  recoverable: the message is retained 31 days in
+  research-jobs-dead-letter-sub and can be republished. Acking with 204
+  and then losing the claim holder to a crash loses the work silently,
+  with nothing left to retry it. This is a trade-off chosen, not a
+  problem solved (see known shortcuts).
+- Release by outcome: 2xx, 400 and 422 mark the claim done; any other
+  failure DELETES it, so Pub/Sub's retry is not blocked as IN_FLIGHT by
+  our own bookkeeping.
+- Firestore errors fail open (DEDUP_ERROR, then run anyway). The dedup
+  store is an optimisation and its outage must not become a service
+  outage. The worst case is a duplicate run, the old status quo.
 
 ## Known shortcuts to document honestly in the README
 
@@ -120,7 +148,31 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   service account with the Cloud Run Invoker role for the push
   subscription.
 - API keys as plain env vars rather than Secret Manager.
-- In-memory idempotency set, broken across instances.
+- The Firestore stale-claim takeover is not atomic. Two duplicates can
+  both find a claim older than 10 minutes and both take it over and run.
+  Fixing it needs a Firestore transaction. It requires a crash, then two
+  concurrent duplicates more than ten minutes later, so it is out of
+  scope at this volume. Recorded in a comment in service-b/main.py.
+- If marking a claim done fails, it stays "running" and goes stale after
+  10 minutes, so a later duplicate would rerun the job. If deleting a
+  claim after a failure fails, every retry sees IN_FLIGHT for up to 10
+  minutes. With the ~70s of total backoff measured on 17 Dec, all five
+  attempts would be used inside that window and the message would be
+  dead-lettered without running again.
+- An early duplicate, arriving while the original is still running, hits
+  IN_FLIGHT on every retry. With the ~70s of total backoff measured on
+  17 Dec and runs of up to 90s, all five delivery attempts can be used
+  before the original finishes, so a job that completed successfully can
+  still produce a dead letter. No work is lost: the original run
+  completes and marks the claim done; what reaches the dead letter topic
+  is a copy of the message. Caution: a dead letter gets a NEW messageId
+  (observed 17 Dec), so republishing this one would NOT be deduped and
+  would rerun a completed job. Check processed_messages for the original
+  before republishing. Mitigation if it ever matters: raise
+  max-delivery-attempts, or lengthen min-retry-delay so the attempts
+  outlast a cold-start run.
+- service-b's direct dependencies are pinned, but google-cloud-firestore's
+  transitive ones (grpcio, protobuf, google-api-core) are not.
 - No job status endpoint. The caller gets a message ID and has no way to
   retrieve the result. Real systems need GET /jobs/{id}, a websocket, or
   an email.
@@ -131,6 +183,13 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
 - infrastructure config lives only in gcloud commands, not in version
   control. The ack deadline, env vars, memory and port settings have no
   file representation. Terraform or Pulumi would fix this.
+- roles/datastore.user is granted project-wide to the default compute
+  service account (2026-12-21), so service-a and research-api also get
+  Firestore read and write access although neither needs it. Fix:
+  give service-b a dedicated service account with datastore.user
+  granted to it alone, then REMOVE the project-level binding on the
+  default compute account. Without the removal the fix is cosmetic and
+  the broad grant stays in place.
 - research-assistant's requirements.txt has no version pins
 - scale-to-zero means a latent break produces no error signal until the
   next request. Zero errors and zero requests look identical on a
@@ -649,3 +708,58 @@ Other readings:
   alone cannot show it: a real first delivery and the code's fallback
   both print 1.
 - research-api cached the result (1 entry), per instance as before.
+
+### 2026-12-21
+
+Step 7, stage 1 (infrastructure) and stage 2 (code). Not deployed.
+
+Stage 1:
+
+- no App Engine app in the project, so nothing forced a multi-region
+  location. No Firestore database existed.
+- enabled firestore.googleapis.com.
+- created the default database:
+  `gcloud firestore databases create --project=research-pubsub-demo
+  --database="(default)" --location=europe-west1 --type=firestore-native`
+  describe: type FIRESTORE_NATIVE, locationId europe-west1,
+  concurrencyMode PESSIMISTIC, freeTier true.
+- granted roles/datastore.user at project level to
+  792429040312-compute@developer.gserviceaccount.com, the account
+  service-b runs as (see known shortcuts: too broad).
+
+Stage 2, service-b:
+
+- async client verified by installing google-cloud-firestore 2.34.3 and
+  inspecting it: google.cloud.firestore.AsyncClient. create, get,
+  update and delete on AsyncDocumentReference are coroutine functions,
+  so the claim does not block the event loop.
+- claim placed after the three payload drop checks and before START, so
+  a dropped malformed message leaves no claim. Dedup is skipped when
+  messageId is missing, since every such message would otherwise share
+  the "unknown" document.
+- 5s timeout on every Firestore call so a slow Firestore fails open
+  quickly instead of adding latency.
+- new log keywords, each with message_id: DUPLICATE, IN_FLIGHT,
+  STALE_CLAIM, and DEDUP_ERROR for the fail-open path.
+- requirements.txt pinned to the versions in the running image
+  (fastapi 0.168.1, uvicorn 0.58.0, httpx 0.29.0, read from the Cloud
+  Build log of build 2c2ee841, whose digest matches revision
+  service-b-00007-mcn), plus google-cloud-firestore 2.34.3.
+
+Live checks against the (default) database, throwaway document id,
+deleted afterwards:
+
+- a second create on the same document id raised
+  google.api_core.exceptions.AlreadyExists, code 409. The claim is
+  atomic.
+- claimed_at comes back as google.api_core.datetime_helpers.
+  DatetimeWithNanoseconds, timezone-aware UTC. Subtracting it from a
+  naive datetime.now() raised TypeError: can't subtract offset-naive and
+  offset-aware datetimes. The code uses datetime.now(timezone.utc).
+- the computed age was -21s because this laptop's clock runs about 20s
+  behind GCP. That shows the stale check really does cross two clocks.
+  A negative age is under 10 minutes, so it lands on IN_FLIGHT.
+- run locally with a short-lived gcloud access token; no Application
+  Default Credentials on this machine.
+
+Not deployed. Stage 3 is the test, still to be designed.
