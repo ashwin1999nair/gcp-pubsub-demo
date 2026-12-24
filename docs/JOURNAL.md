@@ -5,7 +5,8 @@ Current state, decisions and session log for this repo.
 ## NEXT SESSION, START HERE
 
 Step 6 PASSED on 2026-12-19 (see session log). Step 7, idempotency on
-messageId in Firestore, is written but not deployed (see 2026-12-21).
+messageId in Firestore, is written and unit tested but not deployed (see
+2026-12-21 and 2026-12-24).
 
 ## GCP state
 
@@ -87,7 +88,8 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   7 Dec cold-start test failed on an unrelated research-api bug (see
   session log), now fixed. Passed from cold on 2026-12-19.
 - 7. Idempotency on messageId, in Firestore. Infrastructure done and
-  code written 2026-12-21. NOT YET DEPLOYED OR TESTED.
+  code written 2026-12-21. Decision logic unit tested 2026-12-24 (stage
+  3a). NOT YET DEPLOYED OR TESTED LIVE.
 - 8. Cloud Logging - trace one request end to end.
 - 9. README, .gitignore, push to GitHub as a new repo.
 
@@ -191,6 +193,15 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   default compute account. Without the removal the fix is cosmetic and
   the broad grant stays in place.
 - research-assistant's requirements.txt has no version pins
+- when the claim decision fails open (DEDUP_ERROR op=decide, a claim
+  document whose claimed_at is an unexpected type), owned is False, so
+  the bad document is never repaired, marked done or released. Dedup is
+  then off for that message for good: every duplicate delivery also fails
+  open and reruns the pipeline. A run that succeeds returns 204 and ends
+  it; a run that fails is retried, and each retry reruns, up to the
+  five-delivery dead letter cap. So one malformed claim document costs up
+  to five full pipeline runs, not one. Worst case, this is the
+  pre-step-7 status quo for that one message.
 - scale-to-zero means a latent break produces no error signal until the
   next request. Zero errors and zero requests look identical on a
   dashboard.
@@ -621,8 +632,10 @@ Later on 2026-12-17: non-object payload fix. PASSED.
 - research-api was not called.
 - the drop line, like the existing decode-failure line it copies, has no
   leading keyword such as REJECTED or DROPPED, so it is not greppable
-  the way START, DONE, FAILED and REJECTED are. Search for "dropping"
-  to find all three drop paths (no data, undecodable, not an object).
+  the way START, DONE, FAILED and REJECTED are. FIXED 2026-12-24 (commit
+  0223e9f, not yet deployed): all three drop paths (no data, undecodable,
+  not an object) now start with DROPPED. Grep for DROPPED, not
+  "dropping": the REJECTED line still ends in ", dropping".
 
 ### 2026-12-19
 
@@ -763,3 +776,51 @@ deleted afterwards:
   Default Credentials on this machine.
 
 Not deployed. Stage 3 is the test, still to be designed.
+
+### 2026-12-24
+
+Step 7, stage 3a: unit tests for the claim decision. No Firestore, no
+network, no deploy. Commit 0223e9f.
+
+- extracted the decision on an existing claim into service-b/claims.py:
+  decide_existing_claim(existing, now) is a pure function returning
+  (DUPLICATE, IN_FLIGHT or STALE, age). No I/O and no logging;
+  claim_message keeps the Firestore calls and the log lines. A separate
+  module rather than main.py, because importing main reads
+  RESEARCH_API_URL and imports the Firestore client. Same reason as
+  agents/content.py in research-assistant.
+- behaviour pinned by the tests: done is DUPLICATE whatever its age; any
+  other status, including missing or unknown, is decided by age; under
+  10 minutes is IN_FLIGHT, exactly 10:00 and older is STALE; claimed_at
+  missing or None is STALE (a claim with no time could never age out);
+  claimed_at in the future (clock skew) gives a negative age and is
+  IN_FLIGHT; an empty document is STALE; a naive now or a string
+  claimed_at raises TypeError.
+- 15 tests in service-b/tests/test_claims.py, all timezone-aware, 0.03s.
+- pytest.ini (pythonpath = ., testpaths = tests) and tests/ match
+  research-assistant. pytest==9.1.1 lives in requirements-dev.txt
+  (-r requirements.txt plus pytest), so it stays out of the image.
+  research-assistant puts pytest in requirements.txt; that part was not
+  copied.
+- Dockerfile now copies claims.py. Without it the deploy would fail with
+  ModuleNotFoundError. Any new module must be added there.
+- the decision call is now fail-open like every other step in the dedup
+  path: an exception logs DEDUP_ERROR op=decide and returns RUN, False.
+  Before, an unexpected claimed_at type raised an uncaught TypeError and
+  /push returned a bare 500. See known shortcuts for what fail-open costs
+  here.
+- the stale takeover writes takeover_fields(attempt, SERVER_TIMESTAMP),
+  which also resets status to "running". Before, a takeover left an
+  unexpected status in place.
+- the three drop paths log DROPPED message_id=... attempt=... with the
+  reason, so every lifecycle event has a keyword for step 8's trace.
+
+What the tests do NOT prove (both need a mock or a live check):
+
+- that claim_message actually passes takeover_fields to doc.update. The
+  test only checks what takeover_fields returns.
+- that the op=decide catch behaves as intended. The test only shows the
+  pure function still raises; the catch in main.py is not exercised.
+
+Local setup: service-b/venv (gitignored), installed with
+python -m pip install -r requirements-dev.txt.
