@@ -3,12 +3,14 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import FastAPI, Request, Response
 from google.api_core import exceptions as google_exceptions
 from google.cloud import firestore
+
+from claims import DUPLICATE, IN_FLIGHT, decide_existing_claim, takeover_fields
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -19,13 +21,8 @@ PERMANENT_STATUSES = {400, 422}
 
 CLAIMS_COLLECTION = "processed_messages"
 FIRESTORE_TIMEOUT = 5.0
-# Longest measured pipeline run is about 90s, so a claim older than this
-# belongs to a dead worker, not a slow one.
-STALE_CLAIM_AFTER = timedelta(minutes=10)
 
 RUN = "run"
-DUPLICATE = "duplicate"
-IN_FLIGHT = "in_flight"
 
 app = FastAPI()
 
@@ -103,19 +100,24 @@ async def claim_message(message_id, topic, attempt, retry_vanished=True):
         return RUN, False
 
     existing = snapshot.to_dict()
-    if existing.get("status") == "done":
+    try:
+        # claimed_at is timezone-aware UTC, so now() must be too.
+        decision, age = decide_existing_claim(existing, datetime.now(timezone.utc))
+    except Exception as e:
+        logger.error(
+            "DEDUP_ERROR message_id=%s op=decide (%s), continuing without dedup",
+            message_id, type(e).__name__
+        )
+        return RUN, False
+
+    if decision == DUPLICATE:
         logger.info(
             "DUPLICATE message_id=%s attempt=%s already done, acking",
             message_id, attempt
         )
         return DUPLICATE, False
 
-    claimed_at = existing.get("claimed_at")
-    # This compares a Firestore server timestamp with the container's clock,
-    # so it crosses two clocks. Skew is negligible against a 10 minute margin.
-    # claimed_at is timezone-aware UTC, so now() must be too.
-    age = datetime.now(timezone.utc) - claimed_at if claimed_at else None
-    if age is not None and age < STALE_CLAIM_AFTER:
+    if decision == IN_FLIGHT:
         logger.warning(
             "IN_FLIGHT message_id=%s attempt=%s claimed %.0fs ago by attempt=%s, retry later",
             message_id, attempt, age.total_seconds(), existing.get("attempt")
@@ -134,7 +136,7 @@ async def claim_message(message_id, topic, attempt, retry_vanished=True):
     )
     try:
         await doc.update(
-            {"claimed_at": firestore.SERVER_TIMESTAMP, "attempt": attempt},
+            takeover_fields(attempt, firestore.SERVER_TIMESTAMP),
             timeout=FIRESTORE_TIMEOUT,
         )
     except Exception as e:
@@ -188,22 +190,25 @@ async def handle_push(request: Request):
     raw = message.get("data")
 
     if not raw:
-        logger.warning("message %s has no data field, dropping", message_id)
+        logger.warning(
+            "DROPPED message_id=%s attempt=%s no data field",
+            message_id, attempt
+        )
         return Response(status_code=204)
 
     try:
         payload = json.loads(base64.b64decode(raw).decode("utf-8"))
     except Exception as e:
         logger.error(
-            "message %s could not be decoded (%s), dropping",
-            message_id, type(e).__name__
+            "DROPPED message_id=%s attempt=%s could not be decoded (%s)",
+            message_id, attempt, type(e).__name__
         )
         return Response(status_code=204)
 
     if not isinstance(payload, dict):
         logger.error(
-            "message %s payload is not a JSON object (%s), dropping",
-            message_id, type(payload).__name__
+            "DROPPED message_id=%s attempt=%s payload is not a JSON object (%s)",
+            message_id, attempt, type(payload).__name__
         )
         return Response(status_code=204)
 
