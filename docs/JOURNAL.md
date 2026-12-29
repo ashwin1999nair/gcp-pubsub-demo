@@ -4,9 +4,12 @@ Current state, decisions and session log for this repo.
 
 ## NEXT SESSION, START HERE
 
-Step 6 PASSED on 2026-12-19 (see session log). Step 7, idempotency on
-messageId in Firestore, is written and unit tested but not deployed (see
-2026-12-21 and 2026-12-24).
+Step 7, idempotency on messageId in Firestore, is deployed and PASSED its
+live tests on 2026-12-29 (see session log). Next is step 8, tracing one
+request end to end in Cloud Logging.
+
+Open question from 2026-12-29: one cold run took 183.2s, twice the ~90s
+the design assumed, because research-api's embed+store took 107.9s.
 
 ## GCP state
 
@@ -49,6 +52,9 @@ Deployed and working:
   Since 2026-12-17 runs revision service-b-00007-mcn (commit adba8be),
   which also drops payloads that decode to valid JSON but not an object.
   Verified 2026-12-17.
+  Since 2026-12-29 runs revision service-b-00008-skn (code from commits
+  8e7da46 and 0223e9f), which adds Firestore dedup on messageId and the
+  DROPPED keyword. Dedup verified 2026-12-29.
 
 Pub/Sub:
 
@@ -87,9 +93,9 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
   httpx timeout 240 and ack deadline 300 applied on 2026-11-30. The
   7 Dec cold-start test failed on an unrelated research-api bug (see
   session log), now fixed. Passed from cold on 2026-12-19.
-- 7. Idempotency on messageId, in Firestore. Infrastructure done and
-  code written 2026-12-21. Decision logic unit tested 2026-12-24 (stage
-  3a). NOT YET DEPLOYED OR TESTED LIVE.
+- 7. [DONE] Idempotency on messageId, in Firestore. Infrastructure done
+  and code written 2026-12-21. Decision logic unit tested 2026-12-24
+  (stage 3a). Deployed and tested live 2026-12-29 (stage 3b).
 - 8. Cloud Logging - trace one request end to end.
 - 9. README, .gitignore, push to GitHub as a new repo.
 
@@ -130,7 +136,10 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
 - Claim is a create-only write, so check and claim are one atomic
   operation. On an existing claim: done -> DUPLICATE, 204; running and
   under 10 min old -> IN_FLIGHT, 500; running and older -> STALE_CLAIM,
-  take over and run. 10 min because the longest measured run is ~90s.
+  take over and run. 10 min because the longest measured run was ~90s.
+  CORRECTED 2026-12-29: a 183.2s run has now been measured. 10 min still
+  holds, because the 240s httpx timeout caps how long a live worker can
+  hold a claim.
 - IN_FLIGHT returns 500, not 204. A spurious dead letter is visible and
   recoverable: the message is retained 31 days in
   research-jobs-dead-letter-sub and can be republished. Acking with 204
@@ -824,3 +833,104 @@ What the tests do NOT prove (both need a mock or a live check):
 
 Local setup: service-b/venv (gitignored), installed with
 python -m pip install -r requirements-dev.txt.
+
+### 2026-12-29
+
+Step 7, stage 3b: deployed service-b and tested dedup live. PASSED.
+
+Deployed with `gcloud run deploy service-b --source .
+--region=europe-west1` as revision service-b-00008-skn, Ready, 100%
+traffic. RESEARCH_API_URL unchanged. processed_messages was empty before
+the tests, and no service had received a request since 19 Dec.
+
+KNOWN LIMITATION: tests 1 to 3 POST directly to /push and bypass Pub/Sub
+entirely, so they test service-b's logic, not Pub/Sub's redelivery
+behaviour. That half was proven on 17 December.
+
+All times are Cloud Logging or Firestore server times (UTC).
+
+Test 0, happy path through service-a. PASSED.
+
+```
+01:23:44.450  START message_id=23544155369561533 attempt=1 topic='tidal energy projects in Ireland'
+01:26:47.624  DONE message_id=23544155369561533 attempt=1 in 183.2s report_chars=3733 sources=3
+```
+
+- /push returned 204. No DEDUP_ERROR lines, so Firestore was really used
+  and the path did not just fail open.
+- document: absent, then running (claimed_at 01:23:44.404), then done
+  (completed_at 01:26:47.643). topic and attempt=1 populated.
+
+Test 1, sequential duplicate. PASSED.
+
+```
+01:27:11.531  DUPLICATE message_id=23544155369561533 attempt=2 already done, acking
+```
+
+- /push returned 204 in 0.07s. No START. research-api's request log is
+  empty for that window. The document's update_time did not change.
+- the envelope was rebuilt, not captured: service-b does not log
+  envelopes. Same messageId, same data bytes; publishTime is approximate
+  and deliveryAttempt was set to 2. The handler does not read publishTime.
+
+Test 2, concurrent duplicate, second POST about 2s after the first.
+PASSED.
+
+```
+01:27:51.551  START message_id=manual-test2-20261229 attempt=1 topic='history of the Antikythera mechanism'
+01:27:53.584  IN_FLIGHT message_id=manual-test2-20261229 attempt=2 claimed 2s ago by attempt=1, retry later
+01:28:09.739  DONE message_id=manual-test2-20261229 attempt=1 in 18.2s report_chars=4071 sources=3
+```
+
+- the duplicate got 500 in 0.05s, the original 204. research-api received
+  one request. The duplicate did not modify the claim.
+
+Test 3, stale claim takeover. Seeded by hand: status running, claimed_at
+11 minutes in the past, attempt 1. PASSED.
+
+```
+01:28:41.092  STALE_CLAIM message_id=manual-test3-20261229 attempt=2 claim age=661s by attempt=1, taking over
+01:28:41.114  START message_id=manual-test3-20261229 attempt=2 topic='how sourdough starter fermentation works'
+01:28:56.961  DONE message_id=manual-test3-20261229 attempt=2 in 15.8s report_chars=4246 sources=3
+```
+
+- during the run: status running, claimed_at 01:28:41.099, attempt 2, so
+  takeover_fields does reach doc.update. Ended as done.
+- it cannot show that status was RESET, because it was seeded as running
+  already.
+
+Test 3b, added to close that gap. Seeded with status "crashed", and sent
+with an extra field so research-api answers 422 and no Gemini call is
+made. PASSED.
+
+```
+01:28:41.085  STALE_CLAIM message_id=manual-test3b-20261229 attempt=2 claim age=661s by attempt=1, taking over
+01:28:41.099  START message_id=manual-test3b-20261229 attempt=2 topic='takeover status reset check'
+01:28:41.158  REJECTED message_id=manual-test3b-20261229 attempt=2 after 0.1s status=422
+```
+
+- a Firestore point-in-time read at the START timestamp shows status
+  running, attempt 2: reset from "crashed" before the run. Ended as done,
+  which also exercises marking a REJECTED message done.
+
+This settles the first item stage 3a could not prove (takeover_fields
+reaches doc.update). Still NOT exercised live: every DEDUP_ERROR
+fail-open path including op=decide, release_claim after a failure, and
+two duplicates racing for the same new claim (test 2's were 2s apart).
+
+The 183.2s run in test 0:
+
+- cold start about 62s, as usual. embed+store took 107.9s, against 2.5s
+  on 19 Dec and 4.7s and 2.7s in tests 2 and 3 on the same instance.
+- cause not established. One of the three pages was a rvo.nl file under
+  /sites/default/files, so a very large document is the likely suspect.
+- headroom that run: 56.8s to the 240s httpx timeout, 116.5s to the 300s
+  ack deadline. On 19 Dec it was 156.7s and 213.9s. NOT measured,
+  extrapolated: with the 26 Nov ~100s cold start it would have been about
+  221s, 19s from the httpx timeout.
+- the IN_FLIGHT shortcut above assumes runs of up to 90s. Longer runs
+  make it more likely that an early duplicate uses all five attempts and
+  is dead-lettered.
+
+Three Gemini calls. The four processed_messages documents are kept as
+evidence.
