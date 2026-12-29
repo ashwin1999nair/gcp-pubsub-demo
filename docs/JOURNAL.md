@@ -55,6 +55,8 @@ Deployed and working:
   Since 2026-12-29 runs revision service-b-00008-skn (code from commits
   8e7da46 and 0223e9f), which adds Firestore dedup on messageId and the
   DROPPED keyword. Dedup verified 2026-12-29.
+  Live revision is service-b-00010-4s2: same image as 00008-skn, created
+  when RESEARCH_API_URL was restored after test 4 on 2026-12-29.
 
 Pub/Sub:
 
@@ -849,7 +851,7 @@ Deployed with `gcloud run deploy service-b --source .
 traffic. RESEARCH_API_URL unchanged. processed_messages was empty before
 the tests, and no service had received a request since 19 Dec.
 
-KNOWN LIMITATION: tests 1 to 3 POST directly to /push and bypass Pub/Sub
+KNOWN LIMITATION: tests 1 to 4 POST directly to /push and bypass Pub/Sub
 entirely, so they test service-b's logic, not Pub/Sub's redelivery
 behaviour. That half was proven on 17 December.
 
@@ -921,8 +923,8 @@ made. PASSED.
 
 This settles the first item stage 3a could not prove (takeover_fields
 reaches doc.update). Still NOT exercised live: every DEDUP_ERROR
-fail-open path including op=decide, release_claim after a failure, and
-two duplicates racing for the same new claim (test 2's were 2s apart).
+fail-open path including op=decide (and op=release, a release that itself
+fails; the normal release is test 4 below), and two duplicates racing for the same new claim (test 2's were 2s apart).
 
 The 183.2s run in test 0:
 
@@ -938,5 +940,33 @@ The 183.2s run in test 0:
   make it more likely that an early duplicate uses all five attempts and
   is dead-lettered.
 
-Three Gemini calls. The four processed_messages documents are kept as
-evidence.
+Test 4, releasing the claim after a failure. PASSED.
+
+RESEARCH_API_URL was pointed at .../dlq-test, env var only (revision
+service-b-00009-qk5, same image), so research-api answered 404. The same
+messageId was then POSTed to /push three times: twice while broken, once
+after restoring the URL.
+
+```
+01:37:49.738  START message_id=manual-test4-20261229 attempt=1 topic='how lighthouse Fresnel lenses work'
+01:37:49.985  FAILED message_id=manual-test4-20261229 attempt=1 after 0.2s (HTTPStatusError status=404)
+01:37:51.257  START message_id=manual-test4-20261229 attempt=2 topic='how lighthouse Fresnel lenses work'
+01:37:51.292  FAILED message_id=manual-test4-20261229 attempt=2 after 0.0s (HTTPStatusError status=404)
+01:38:15.413  START message_id=manual-test4-20261229 attempt=3 topic='how lighthouse Fresnel lenses work'
+01:38:32.560  DONE message_id=manual-test4-20261229 attempt=3 in 17.1s report_chars=3948 sources=3
+```
+
+- attempts 1 and 2 returned 500, attempt 3 returned 204. No IN_FLIGHT and
+  no DEDUP_ERROR.
+- document: absent; running, attempt 1, claimed_at 01:37:49.715; deleted;
+  running, attempt 2, claimed_at 01:37:51.233; deleted; running, attempt
+  3, claimed_at 01:38:15.389; done. The first two running states come from
+  point-in-time reads at the START timestamps.
+- restored as revision service-b-00010-4s2. describe shows
+  RESEARCH_API_URL =
+  https://research-api-792429040312.europe-west1.run.app, 100% traffic.
+- the comment fix in claims.py (commit 722f46c) is not in the running
+  image. It changes no behaviour, so it was not worth a rebuild.
+
+Four Gemini calls in total. The five processed_messages documents are
+kept as evidence.
