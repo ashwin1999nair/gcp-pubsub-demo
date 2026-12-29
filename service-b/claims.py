@@ -5,8 +5,9 @@ environment and imports the Firestore client, so the tests would need both.
 """
 from datetime import timedelta
 
-# Longest measured pipeline run is about 90s, so a claim older than this
-# belongs to a dead worker, not a slow one.
+# Longest measured run is 183.2s including a cold start (29 Dec 2026), and the
+# caller's httpx timeout is 240s, so a claim older than this belongs to a dead
+# worker, not a slow one.
 STALE_CLAIM_AFTER = timedelta(minutes=10)
 
 DUPLICATE = "duplicate"

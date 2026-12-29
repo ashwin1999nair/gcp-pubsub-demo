@@ -136,10 +136,9 @@ POST /jobs -> service-a -> topic research-jobs -> push subscription
 - Claim is a create-only write, so check and claim are one atomic
   operation. On an existing claim: done -> DUPLICATE, 204; running and
   under 10 min old -> IN_FLIGHT, 500; running and older -> STALE_CLAIM,
-  take over and run. 10 min because the longest measured run was ~90s.
-  CORRECTED 2026-12-29: a 183.2s run has now been measured. 10 min still
-  holds, because the 240s httpx timeout caps how long a live worker can
-  hold a claim.
+  take over and run. 10 min because the longest measured run is 183.2s
+  including a cold start (2026-12-29; this said ~90s until then), and
+  service-b gives up on a run at its 240s httpx timeout.
 - IN_FLIGHT returns 500, not 204. A spurious dead letter is visible and
   recoverable: the message is retained 31 days in
   research-jobs-dead-letter-sub and can be republished. Acking with 204
@@ -720,6 +719,13 @@ Headroom, measured:
   spare) and delivery to response about 127s (173s spare). research-api's
   cold start would need to exceed about 216s before the httpx timeout
   binds.
+- QUALIFIED 2026-12-29: this was a fast run, NOT the worst case. On
+  29 Dec the httpx call took 183.2s (56.8s spare) with a normal ~62s cold
+  start, because embed+store took 107.9s. Pipeline work alone was about
+  121s, against 23.6s here. NOT measured, extrapolated: that pipeline
+  plus a 26 Nov ~100s cold start is about 221s, leaving about 19s, and
+  the httpx timeout would bind at a cold start of about 119s, not 216s.
+  The timeout stays at 240s. See the 2026-12-29 entry.
 
 Other readings:
 
